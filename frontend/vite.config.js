@@ -11,6 +11,11 @@ export default defineConfig({
       '/api': 'http://localhost:5000'
     }
   },
+  // The on-device Whisper worker imports transformers.js, which code-splits;
+  // that needs ES-module workers.
+  worker: {
+    format: 'es'
+  },
   build: {
     sourcemap: false,
     outDir: 'dist'

@@ -1,381 +1,455 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { pipeline, env } from '@huggingface/transformers';
 
-// English-only "tiny" Whisper: ~40MB quantised, small enough to download in the
-// browser and fast enough to run on-device via WebAssembly. Because it runs
-// entirely on the user's device it needs NO API key and NO server, and works on
-// every browser — including iOS Safari and Firefox, which have no built-in
-// Web Speech API.
-const MODEL_ID = 'Xenova/whisper-tiny.en';
-const TARGET_SAMPLE_RATE = 16000; // Whisper expects 16 kHz mono audio
-const SEGMENT_SECONDS = 6; // transcribe in ~6s chunks so text appears live
-const MAX_SEGMENT_SECONDS = 30; // never send more than Whisper's 30s window at once
+const TARGET_SAMPLE_RATE = 16000; // the model expects 16 kHz mono audio
 
-// Fetch model weights + WASM runtime from the Hugging Face CDN at runtime.
-// Nothing is bundled, so the app build stays small.
-env.allowLocalModels = false;
+// Pause-based segmentation: a phrase is sent for transcription as soon as the
+// speaker pauses, so text appears right after each phrase instead of waiting
+// for a fixed-length chunk. Silence is never transcribed (saves phone CPU and
+// avoids the model inventing words on silence).
+const END_SILENCE_MS = 500; // pause that ends a phrase
+const MIN_SEGMENT_MS = 900; // don't cut very short phrases on a tiny pause
+const MAX_SEGMENT_MS = 9000; // long monologue: cut so text keeps flowing
+const MIN_VOICED_MS = 250; // ignore clicks/bumps
+const PREROLL_MS = 300; // keep the start of the first word
+const STOP_WAIT_MS = 25000; // max wait for the last phrase when submitting
 
-/** Linear-interpolation resampler to 16 kHz (Whisper's expected rate). */
-function resampleTo16k(samples, fromRate) {
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Downsample to 16 kHz by averaging (a cheap low-pass), then return mono Float32. */
+function downsampleTo16k(samples, fromRate) {
   if (!fromRate || fromRate === TARGET_SAMPLE_RATE) return samples;
   const ratio = fromRate / TARGET_SAMPLE_RATE;
   const outLength = Math.max(0, Math.floor(samples.length / ratio));
   const out = new Float32Array(outLength);
   for (let i = 0; i < outLength; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = samples[idx] || 0;
-    const s1 = samples[idx + 1] !== undefined ? samples[idx + 1] : s0;
-    out[i] = s0 + (s1 - s0) * frac;
+    const start = Math.floor(i * ratio);
+    const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += samples[j];
+    out[i] = sum / (end - start);
   }
   return out;
 }
 
-/**
- * Consume up to `maxSamples` samples from the FRONT of `chunks` (mutating it),
- * returning them as one Float32Array. Any leftover samples stay buffered for the
- * next transcription. This keeps each Whisper call within its ~30s window even
- * if audio piled up while a previous transcription was running.
- */
-function takeWindow(chunks, maxSamples) {
-  const out = new Float32Array(maxSamples);
-  let filled = 0;
-  while (filled < maxSamples && chunks.length) {
-    const head = chunks[0];
-    const need = maxSamples - filled;
-    if (head.length <= need) {
-      out.set(head, filled);
-      filled += head.length;
-      chunks.shift();
-    } else {
-      out.set(head.subarray(0, need), filled);
-      filled += need;
-      chunks[0] = head.subarray(need);
-    }
+function concat(chunks) {
+  let length = 0;
+  for (const chunk of chunks) length += chunk.length;
+  const out = new Float32Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
   }
-  return out.subarray(0, filled);
+  return out;
+}
+
+function rms(samples) {
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / (samples.length || 1));
+}
+
+// ---------- Shared speech worker (one per page, reused across questions) ----------
+
+let worker = null;
+let modelReady = false;
+let loadPromise = null;
+let loadHandlers = null;
+let nextId = 1;
+const pending = new Map();
+const progressListeners = new Set();
+
+function failAll(message) {
+  for (const { reject } of pending.values()) reject(new Error(message));
+  pending.clear();
+}
+
+function getWorker() {
+  if (worker) return worker;
+  worker = new Worker(new URL('../workers/speech.worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = (event) => {
+    const message = event.data || {};
+    if (message.type === 'progress') {
+      progressListeners.forEach((listener) => listener(message.value));
+    } else if (message.type === 'ready') {
+      modelReady = true;
+      progressListeners.forEach((listener) => listener(100));
+      loadHandlers?.resolve();
+      loadHandlers = null;
+    } else if (message.type === 'load-error') {
+      loadHandlers?.reject(new Error(message.message));
+      loadHandlers = null;
+    } else if (message.type === 'result' || message.type === 'error') {
+      const handlers = pending.get(message.id);
+      if (!handlers) return;
+      pending.delete(message.id);
+      if (message.type === 'result') handlers.resolve(message.text || '');
+      else handlers.reject(new Error(message.message));
+    }
+  };
+  worker.onerror = (event) => {
+    const message = event?.message || 'The speech recognition worker crashed.';
+    loadHandlers?.reject(new Error(message));
+    loadHandlers = null;
+    failAll(message);
+    worker?.terminate();
+    worker = null;
+    modelReady = false;
+    loadPromise = null;
+  };
+  return worker;
+}
+
+function loadModel() {
+  if (modelReady) return Promise.resolve();
+  if (!loadPromise) {
+    loadPromise = new Promise((resolve, reject) => {
+      loadHandlers = { resolve, reject };
+      getWorker().postMessage({ type: 'load' });
+    }).catch((error) => {
+      loadPromise = null;
+      throw error;
+    });
+  }
+  return loadPromise;
+}
+
+function transcribeAudio(audio) {
+  return new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    getWorker().postMessage({ type: 'transcribe', id, audio }, [audio.buffer]);
+  });
 }
 
 /**
- * On-device (in-browser) live speech-to-text using Hugging Face Whisper via
- * transformers.js. Records the microphone through the Web Audio API, buffers
- * ~6-second segments, resamples to 16 kHz, and transcribes each segment locally
- * so the candidate sees their words appear while they speak — with no API key,
- * no per-use cost, and full privacy (audio never leaves the device).
+ * On-device live speech-to-text (Moonshine via transformers.js in a Web Worker).
+ * Works in every modern browser - including those without built-in speech
+ * recognition - with no API key, and the audio never leaves the device.
  *
- * The model is downloaded once (with progress reporting) and then cached by the
- * browser. Falls back gracefully: if the model can't load, the UI offers typing.
+ * `getStream` returns (or re-acquires) the microphone MediaStream.
  */
-export function useLiveTranscription({ stream, enabled }) {
-  const [status, setStatus] = useState('idle'); // idle | loading | ready | recording | error
-  const [loadProgress, setLoadProgress] = useState(0);
+export function useLiveTranscription({ getStream, enabled }) {
+  const [status, setStatus] = useState('idle'); // idle | loading | recording | ready | error
+  const [loadProgress, setLoadProgress] = useState(modelReady ? 100 : 0);
   const [transcript, setTranscript] = useState('');
   const [error, setError] = useState(null);
+  const [needsTap, setNeedsTap] = useState(false);
+  const [isHearing, setIsHearing] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
 
-  const transcriberRef = useRef(null);
-  const wantRef = useRef(false); // still capturing audio?
-  const busyRef = useRef(false); // a transcription is currently running?
-  const inFlightRef = useRef(null); // the in-flight transcription promise
-  const modelPromiseRef = useRef(null);
-  const startSequenceRef = useRef(0);
-  const baseRef = useRef(''); // accumulated transcript text
+  const generationRef = useRef(0);
+  const wantRef = useRef(false);
+  const baseRef = useRef('');
+  const queueRef = useRef(Promise.resolve());
+  const queuedRef = useRef(0);
 
-  const audioCtxRef = useRef(null);
+  const ctxRef = useRef(null);
   const sourceRef = useRef(null);
   const processorRef = useRef(null);
   const sinkRef = useRef(null);
-  const bufferRef = useRef([]); // buffered native-rate samples
-  const nativeRateRef = useRef(TARGET_SAMPLE_RATE);
 
-  const ensureModel = useCallback(async () => {
-    if (transcriberRef.current) return transcriberRef.current;
-    setLoadProgress(0);
-    const transcriber = await pipeline('automatic-speech-recognition', MODEL_ID, {
-      dtype: 'q8', // quantised weights => smaller + faster download
-      progress_callback: (data) => {
-        if (data && data.status === 'progress' && data.total) {
-          setLoadProgress(Math.min(99, Math.round((data.loaded / data.total) * 100)));
-        } else if (data && data.status === 'ready') {
-          setLoadProgress(100);
-        }
-      }
+  // Voice-activity segmentation state.
+  const segRef = useRef({ inSpeech: false, chunks: [], ms: 0, voicedMs: 0, silenceMs: 0, preroll: [], prerollMs: 0 });
+  const noiseFloorRef = useRef(0.004);
+
+  useEffect(() => {
+    const listener = (value) => setLoadProgress(value);
+    progressListeners.add(listener);
+    return () => progressListeners.delete(listener);
+  }, []);
+
+  const loadErrorMessage = (modelError) =>
+    modelError?.message
+      ? `Could not load on-device speech recognition: ${modelError.message}. Check your connection or type your answer.`
+      : 'Could not load on-device speech recognition. Check your connection or type your answer.';
+
+  /** Download the model ahead of time (e.g. while the question is being read). */
+  const preload = useCallback(() => {
+    if (modelReady) return;
+    loadModel().catch(() => {
+      /* reported when transcription is actually started */
     });
-    transcriberRef.current = transcriber;
-    setLoadProgress(100);
-    return transcriber;
   }, []);
 
-  // Transcribe accumulated audio in bounded windows (~6s preferred, capped at
-  // 30s so a single call never exceeds Whisper's window). Guarded so only one
-  // transcription runs at a time; audio keeps buffering meanwhile.
-  const transcribeWindow = useCallback(async (raw) => {
-    if (!raw.length) return;
-    busyRef.current = true;
-    const audio = resampleTo16k(raw, nativeRateRef.current);
-    inFlightRef.current = (async () => {
-      try {
-        const output = await transcriberRef.current(audio);
-        const text = (output && output.text ? output.text : '').trim();
-        if (text) {
-          baseRef.current = baseRef.current ? `${baseRef.current} ${text}` : text;
-          setTranscript(baseRef.current);
+  const enqueue = useCallback((chunks, rate) => {
+    const generation = generationRef.current;
+    const audio = downsampleTo16k(concat(chunks), rate);
+    if (!audio.length) return;
+    queuedRef.current += 1;
+    setIsTranscribing(true);
+    queueRef.current = queueRef.current
+      .then(() => loadModel())
+      .then(() => transcribeAudio(audio))
+      .then((text) => {
+        if (generation !== generationRef.current || !text) return;
+        baseRef.current = baseRef.current ? `${baseRef.current} ${text}` : text;
+        setTranscript(baseRef.current);
+      })
+      .catch((transcriptionError) => {
+        if (generation !== generationRef.current) return;
+        if (!modelReady) {
+          setStatus('error');
+          setError(loadErrorMessage(transcriptionError));
+        } else {
+          setError('Part of your answer could not be transcribed. Keep speaking or type it in.');
         }
-      } catch (transcriptionError) {
-        setError(
-          transcriptionError?.message
-            ? `Could not transcribe this audio segment: ${transcriptionError.message}`
-            : 'Could not transcribe this audio segment. Please try speaking again or type your answer.'
-        );
-      } finally {
-        busyRef.current = false;
-      }
-    })();
-    await inFlightRef.current;
+      })
+      .finally(() => {
+        queuedRef.current -= 1;
+        if (queuedRef.current <= 0) {
+          queuedRef.current = 0;
+          setIsTranscribing(false);
+        }
+      });
   }, []);
 
-  const drain = useCallback(async () => {
-    if (!wantRef.current || busyRef.current || !transcriberRef.current) return;
-    const segmentSamples = SEGMENT_SECONDS * nativeRateRef.current;
-    let count = 0;
-    for (const c of bufferRef.current) count += c.length;
-    if (count < segmentSamples) return;
+  const flushSegment = useCallback(
+    (rate) => {
+      const seg = segRef.current;
+      if (seg.inSpeech && seg.voicedMs >= MIN_VOICED_MS) enqueue(seg.chunks, rate);
+      segRef.current = { inSpeech: false, chunks: [], ms: 0, voicedMs: 0, silenceMs: 0, preroll: [], prerollMs: 0 };
+      setIsHearing(false);
+    },
+    [enqueue]
+  );
 
-    // Take a bounded window and leave the rest buffered for the next call.
-    const maxWindow = MAX_SEGMENT_SECONDS * nativeRateRef.current;
-    const take = Math.min(count, maxWindow);
-    const raw = takeWindow(bufferRef.current, take);
-    await transcribeWindow(raw);
-  }, [transcribeWindow]);
+  const handleAudio = useCallback(
+    (data, rate) => {
+      const ms = (data.length / rate) * 1000;
+      const level = rms(data);
+      const threshold = Math.max(0.006, noiseFloorRef.current * 2.5);
+      const voiced = level > threshold;
+      if (!voiced) noiseFloorRef.current = noiseFloorRef.current * 0.95 + level * 0.05;
 
-  const start = useCallback(async () => {
-    if (!enabled || !stream) return;
-    const startSequence = ++startSequenceRef.current;
-    setError(null);
-    setTranscript('');
-    baseRef.current = '';
-    bufferRef.current = [];
-    busyRef.current = false;
-    inFlightRef.current = null;
-
-    // 1) Start capturing audio IMMEDIATELY (inside the click gesture, which iOS
-    //    requires for the AudioContext). The model downloads in the background
-    //    while audio buffers, so no spoken words are lost and recording begins
-    //    instantly instead of after a ~40MB download.
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) {
-      setStatus('error');
-      setError('This browser cannot capture microphone audio for on-device transcription.');
-      return;
-    }
-
-    let ctx;
-    let source;
-    let processor;
-    let sink;
-    try {
-      ctx = new Ctx();
-      if (ctx.state === 'suspended') await ctx.resume();
-      if (!stream.getAudioTracks().some((track) => track.readyState === 'live' && track.enabled)) {
-        throw new Error('The microphone audio track is unavailable.');
+      const seg = segRef.current;
+      if (!seg.inSpeech) {
+        seg.preroll.push(data);
+        seg.prerollMs += ms;
+        while (seg.prerollMs > PREROLL_MS && seg.preroll.length > 1) {
+          const dropped = seg.preroll.shift();
+          seg.prerollMs -= (dropped.length / rate) * 1000;
+        }
+        if (voiced) {
+          seg.inSpeech = true;
+          seg.chunks = seg.preroll;
+          seg.ms = seg.prerollMs;
+          seg.voicedMs = ms;
+          seg.silenceMs = 0;
+          seg.preroll = [];
+          seg.prerollMs = 0;
+          setIsHearing(true);
+        }
+        return;
       }
-      nativeRateRef.current = ctx.sampleRate || TARGET_SAMPLE_RATE;
 
-      source = ctx.createMediaStreamSource(stream);
-      processor = ctx.createScriptProcessor(4096, 1, 1);
-      processor.onaudioprocess = (event) => {
-        if (!wantRef.current) return;
-        bufferRef.current.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-        drain();
-      };
-      // Route through a zero-gain node so the graph is "pulled" without
-      // echoing the microphone back through the speakers.
-      sink = ctx.createGain();
-      sink.gain.value = 0;
-      source.connect(processor);
-      processor.connect(sink);
-      sink.connect(ctx.destination);
-
-      audioCtxRef.current = ctx;
-      sourceRef.current = source;
-      processorRef.current = processor;
-      sinkRef.current = sink;
-    } catch (captureError) {
-      try {
-        if (processor) processor.onaudioprocess = null;
-        processor?.disconnect();
-        source?.disconnect();
-        sink?.disconnect();
-        if (ctx && ctx.state !== 'closed') await ctx.close();
-      } catch {
-        // Preserve the original capture error.
+      seg.chunks.push(data);
+      seg.ms += ms;
+      if (voiced) {
+        seg.voicedMs += ms;
+        seg.silenceMs = 0;
+      } else {
+        seg.silenceMs += ms;
       }
-      setStatus('error');
-      setError(
-        captureError?.message
-          ? `Could not start microphone capture: ${captureError.message}`
-          : 'Could not start microphone capture. Please check microphone access and try again.'
-      );
-      return;
-    }
-
-    wantRef.current = true;
-    setStatus('loading'); // model still downloading; banner shows progress
-
-    // 2) Load (or reuse) the model. Audio keeps buffering; once ready we drain
-    //    the buffer so anything already spoken gets transcribed too.
-    const modelPromise = ensureModel();
-    modelPromiseRef.current = modelPromise;
-    try {
-      await modelPromise;
-    } catch (modelError) {
-      if (startSequence !== startSequenceRef.current) return;
-      wantRef.current = false;
-      try {
-        processor.onaudioprocess = null;
-        processor.disconnect();
-        source.disconnect();
-        sink.disconnect();
-        await ctx.close();
-      } catch {
-        /* ignore */
+      if ((seg.silenceMs >= END_SILENCE_MS && seg.ms >= MIN_SEGMENT_MS) || seg.ms >= MAX_SEGMENT_MS) {
+        flushSegment(rate);
       }
-      audioCtxRef.current = null;
-      setStatus('error');
-      setError(
-        modelError?.message
-          ? `Could not load on-device speech recognition: ${modelError.message}. Check your connection and try again, or type your answer below.`
-          : 'Could not load on-device speech recognition. Check your connection and try again, or type your answer below.'
-      );
-      return;
-    }
-    if (startSequence !== startSequenceRef.current || !wantRef.current) return;
-    setStatus('recording');
-    drain();
-  }, [enabled, stream, ensureModel, drain]);
+    },
+    [flushSegment]
+  );
 
-
-  // Stop capturing; transcribe any remaining buffered audio so the tail of the
-  // answer isn't lost. Resolves with the full transcript text.
-  const stop = useCallback(async ({ waitForModel = true } = {}) => {
-    startSequenceRef.current += 1;
-    wantRef.current = false;
-
+  const teardownGraph = useCallback(() => {
     try {
       if (processorRef.current) {
         processorRef.current.onaudioprocess = null;
         processorRef.current.disconnect();
       }
-      if (sourceRef.current) sourceRef.current.disconnect();
-      if (sinkRef.current) sinkRef.current.disconnect();
+      sourceRef.current?.disconnect();
+      sinkRef.current?.disconnect();
     } catch {
       /* ignore */
     }
-
-    const ctx = audioCtxRef.current;
-    audioCtxRef.current = null;
-    if (ctx) {
-      try {
-        await ctx.close();
-      } catch {
-        /* ignore */
-      }
-    }
-
-    // Wait for any in-flight transcription to finish.
-    if (inFlightRef.current) {
-      try {
-        await inFlightRef.current;
-      } catch {
-        /* ignore */
-      }
-    }
-
-    if (waitForModel && modelPromiseRef.current && !transcriberRef.current) {
-      try {
-        await modelPromiseRef.current;
-      } catch (modelError) {
-        setStatus('error');
-        setError(
-          modelError?.message
-            ? `Could not load on-device speech recognition: ${modelError.message}. Check your connection and try again, or type your answer below.`
-            : 'Could not load on-device speech recognition. Check your connection and try again, or type your answer below.'
-        );
-      }
-    }
-
-    // Transcribe ALL remaining buffered audio in bounded windows so the tail of
-    // the answer isn't lost, regardless of how much piled up.
-    if (transcriberRef.current) {
-      const maxWindow = MAX_SEGMENT_SECONDS * nativeRateRef.current;
-      while (bufferRef.current.length) {
-        let count = 0;
-        for (const c of bufferRef.current) count += c.length;
-        if (!count) break;
-        const raw = takeWindow(bufferRef.current, Math.min(count, maxWindow));
-        try {
-          const audio = resampleTo16k(raw, nativeRateRef.current);
-          const output = await transcriberRef.current(audio);
-          const text = (output && output.text ? output.text : '').trim();
-          if (text) {
-            baseRef.current = baseRef.current ? `${baseRef.current} ${text}` : text;
-            setTranscript(baseRef.current);
-          }
-        } catch (transcriptionError) {
-          setError(
-            transcriptionError?.message
-              ? `Could not transcribe the end of your answer: ${transcriptionError.message}`
-              : 'Could not transcribe the end of your answer. Please try speaking again or type your answer.'
-          );
-        }
-      }
-    }
-
-    if (transcriberRef.current) setStatus('ready');
-    return baseRef.current;
+    processorRef.current = null;
+    sourceRef.current = null;
+    sinkRef.current = null;
   }, []);
 
-  const reset = useCallback(() => {
+  const start = useCallback(async () => {
+    if (!enabled) return;
+    const generation = ++generationRef.current;
+    teardownGraph();
     baseRef.current = '';
+    queueRef.current = Promise.resolve();
+    queuedRef.current = 0;
+    segRef.current = { inSpeech: false, chunks: [], ms: 0, voicedMs: 0, silenceMs: 0, preroll: [], prerollMs: 0 };
     setTranscript('');
     setError(null);
-    setStatus((s) => (s === 'loading' ? s : 'idle'));
+    setIsTranscribing(false);
+    setIsHearing(false);
+
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx || typeof Worker === 'undefined') {
+      setStatus('error');
+      setError('This browser cannot capture microphone audio for on-device transcription. Please type your answer.');
+      return;
+    }
+
+    // Create/resume the audio context FIRST, synchronously inside the tap when
+    // there is one (iOS only lets audio start from a user gesture). It is kept
+    // alive between questions so later questions don't need another tap.
+    let ctx = ctxRef.current;
+    if (!ctx || ctx.state === 'closed') {
+      try {
+        ctx = new Ctx();
+      } catch (ctxError) {
+        setStatus('error');
+        setError(`Could not start microphone capture: ${ctxError?.message || 'audio unavailable'}.`);
+        return;
+      }
+      ctxRef.current = ctx;
+      ctx.onstatechange = () => {
+        if (ctx.state === 'running') setNeedsTap(false);
+      };
+    }
+    const resumed = ctx.state === 'running' ? Promise.resolve() : ctx.resume().catch(() => {});
+
+    loadModel().catch(() => {});
+    wantRef.current = true;
+    setStatus(modelReady ? 'recording' : 'loading');
+
+    let stream;
+    try {
+      stream = await getStream();
+      if (!stream?.getAudioTracks().some((track) => track.readyState === 'live')) {
+        throw new Error('the microphone audio track is unavailable');
+      }
+    } catch (streamError) {
+      if (generation !== generationRef.current) return;
+      wantRef.current = false;
+      setStatus('error');
+      setError(`Could not access the microphone: ${streamError?.message || 'permission denied'}.`);
+      return;
+    }
+    if (generation !== generationRef.current) return;
+
+    await Promise.race([resumed, wait(500)]);
+    if (generation !== generationRef.current) return;
+    if (ctx.state !== 'running') setNeedsTap(true);
+
+    try {
+      const rate = ctx.sampleRate || TARGET_SAMPLE_RATE;
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      processor.onaudioprocess = (event) => {
+        if (!wantRef.current || generation !== generationRef.current) return;
+        handleAudio(new Float32Array(event.inputBuffer.getChannelData(0)), rate);
+      };
+      // A zero-gain sink keeps the graph running without echoing the mic.
+      const sink = ctx.createGain();
+      sink.gain.value = 0;
+      source.connect(processor);
+      processor.connect(sink);
+      sink.connect(ctx.destination);
+      sourceRef.current = source;
+      processorRef.current = processor;
+      sinkRef.current = sink;
+    } catch (captureError) {
+      teardownGraph();
+      wantRef.current = false;
+      setStatus('error');
+      setError(`Could not start microphone capture: ${captureError?.message || 'unknown error'}.`);
+      return;
+    }
+
+    try {
+      await loadModel();
+    } catch (modelError) {
+      if (generation !== generationRef.current) return;
+      teardownGraph();
+      wantRef.current = false;
+      setStatus('error');
+      setError(loadErrorMessage(modelError));
+      return;
+    }
+    if (generation === generationRef.current && wantRef.current) setStatus('recording');
+  }, [enabled, getStream, handleAudio, teardownGraph]);
+
+  /** Call from a tap when `needsTap` is set (iOS blocked audio without a gesture). */
+  const resumeAudio = useCallback(() => {
+    const ctx = ctxRef.current;
+    if (ctx && ctx.state !== 'running') {
+      ctx
+        .resume()
+        .then(() => setNeedsTap(false))
+        .catch(() => {});
+    } else {
+      setNeedsTap(false);
+    }
   }, []);
 
-  // Clean up the audio graph if the component unmounts mid-recording.
+  /**
+   * Stops capturing and resolves with the full transcript. With waitForModel,
+   * waits for the last phrase (and the model, if still downloading) to finish.
+   */
+  const stop = useCallback(
+    async ({ waitForModel = true } = {}) => {
+      const generation = generationRef.current;
+      const rate = ctxRef.current?.sampleRate || TARGET_SAMPLE_RATE;
+      const wasCapturing = wantRef.current;
+      wantRef.current = false;
+      if (wasCapturing) flushSegment(rate);
+      teardownGraph();
+      setNeedsTap(false);
+      setIsHearing(false);
+
+      if (waitForModel || modelReady) {
+        await Promise.race([queueRef.current, wait(STOP_WAIT_MS)]);
+      }
+      if (generation !== generationRef.current) return baseRef.current;
+      setStatus((s) => (s === 'error' ? s : modelReady ? 'ready' : 'idle'));
+      return baseRef.current;
+    },
+    [flushSegment, teardownGraph]
+  );
+
+  const reset = useCallback(() => {
+    generationRef.current += 1;
+    wantRef.current = false;
+    teardownGraph();
+    baseRef.current = '';
+    queueRef.current = Promise.resolve();
+    queuedRef.current = 0;
+    setTranscript('');
+    setError(null);
+    setNeedsTap(false);
+    setIsHearing(false);
+    setIsTranscribing(false);
+    setStatus('idle');
+  }, [teardownGraph]);
+
   useEffect(
     () => () => {
+      generationRef.current += 1;
       wantRef.current = false;
-      try {
-        if (processorRef.current) {
-          processorRef.current.onaudioprocess = null;
-          processorRef.current.disconnect();
-        }
-        if (sourceRef.current) sourceRef.current.disconnect();
-        if (sinkRef.current) sinkRef.current.disconnect();
-      } catch {
-        /* ignore */
-      }
-      const ctx = audioCtxRef.current;
-      audioCtxRef.current = null;
-      if (ctx) {
-        try {
-          ctx.close();
-        } catch {
-          /* ignore */
-        }
-      }
+      teardownGraph();
+      ctxRef.current?.close().catch(() => {});
+      ctxRef.current = null;
     },
-    []
+    [teardownGraph]
   );
 
   return {
     status,
     loadProgress,
     isRecording: status === 'recording',
+    isHearing,
+    isTranscribing,
+    needsTap,
     transcript,
     error,
+    preload,
     start,
+    resumeAudio,
     stop,
     reset
   };

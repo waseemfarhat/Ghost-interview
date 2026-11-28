@@ -15,6 +15,17 @@ import { Spinner, FullPageSpinner } from '../../components/ui/Spinner';
 
 const EMOTION_BATCH_SIZE = 5;
 
+const MIC_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+
+// Phones and tablets. On these, the browser's speech recognizer needs the
+// microphone to itself: if the page keeps its own getUserMedia mic stream
+// open, recognition hears nothing (or errors), which is why answers stayed
+// empty on mobile while working on laptops.
+const IS_MOBILE =
+  typeof navigator !== 'undefined' &&
+  (/Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(navigator.userAgent || '') ||
+    (/Macintosh/.test(navigator.userAgent || '') && navigator.maxTouchPoints > 1));
+
 /**
  * Interview phases - the single source of truth for what the screen is doing.
  * Every async step checks the phase it expects before acting, so a late audio
@@ -139,17 +150,39 @@ export default function InterviewSessionPage() {
   // can't read a half-collected transcript.
   const captureBusyRef = useRef(false);
 
+  // Which speech-to-text engine captures answers:
+  //   'webspeech' - the browser's streaming recognizer (fastest: words appear
+  //                 while speaking). Used whenever the browser has it.
+  //   'local'     - on-device speech model, for browsers without it or when it fails.
+  const [engine, setEngineState] = useState(null);
+  const engineRef = useRef(null);
+  const setEngine = useCallback((next) => {
+    engineRef.current = next;
+    setEngineState(next);
+  }, []);
+
   const recognition = useSpeechRecognition();
   const voice = useSpeechSynthesis();
   const emotionDetector = useFaceEmotionDetector();
 
-  // Live speech-to-text that works on EVERY device, with NO API key, using a
-  // small Whisper model that runs entirely on-device (via transformers.js).
-  const liveFallbackEnabled = !textOnly;
-  const liveTranscription = useLiveTranscription({
-    stream: micStreamRef.current,
-    enabled: liveFallbackEnabled
-  });
+  /** Returns a live microphone stream, re-acquiring it if it was released. */
+  const ensureMicStream = useCallback(async () => {
+    const current = micStreamRef.current;
+    if (current?.getAudioTracks().some((track) => track.readyState === 'live')) return current;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: MIC_CONSTRAINTS, video: false });
+    if (unmountedRef.current) {
+      stream.getTracks().forEach((track) => track.stop());
+      throw new Error('the interview was closed');
+    }
+    stream.getAudioTracks().forEach((track) => {
+      track.enabled = !micMutedRef.current;
+    });
+    micStreamRef.current = stream;
+    return stream;
+  }, []);
+
+  // On-device speech-to-text (no API key; audio never leaves the device).
+  const liveTranscription = useLiveTranscription({ getStream: ensureMicStream, enabled: !textOnly });
 
   // Async flows below read the latest hook objects through this ref, so a
   // long-running await never acts on a stale closure from an earlier render.
@@ -278,28 +311,52 @@ export default function InterviewSessionPage() {
     });
   }, []);
 
-  const startCapture = useCallback(() => {
-    const { recognition: rec, liveTranscription: local, textOnly: typing } = latest.current;
-    rec.resetTranscript();
-    local.reset();
-    liveOffsetRef.current = 0;
-    if (typing) return;
-    if (!micMutedRef.current) {
-      if (!rec.isSupported) local.start();
-      rec.start();
+  /** Starts the active speech engine. `userInitiated` = called from a tap/click. */
+  const startEngine = useCallback(({ userInitiated = false } = {}) => {
+    if (phaseRef.current !== 'listening' || micMutedRef.current || latest.current.textOnly) return;
+    if (engineRef.current === 'webspeech') {
+      // Right after the interviewer's voice ends, phones may still hold the
+      // audio output; a short pause avoids the recognizer starting deaf. A tap
+      // starts immediately (iOS requires that to happen inside the tap itself).
+      latest.current.recognition.start({ userInitiated, delayMs: !userInitiated && IS_MOBILE ? 300 : 0 });
+    } else {
+      latest.current.liveTranscription.start();
     }
-    startRecorder();
-  }, [startRecorder]);
+  }, []);
+
+  /** Stops the active speech engine; resolves with what it heard. */
+  const stopEngine = useCallback(async ({ waitForModel = false } = {}) => {
+    const { recognition: rec, liveTranscription: local } = latest.current;
+    if (engineRef.current === 'webspeech') {
+      const snapshot = rec.transcript;
+      return longer((await rec.stop()) || '', snapshot);
+    }
+    return (await local.stop({ waitForModel })) || '';
+  }, []);
+
+  const liveTextNow = () =>
+    engineRef.current === 'webspeech'
+      ? latest.current.recognition.transcript
+      : latest.current.liveTranscription.transcript;
+
+  const startCapture = useCallback(
+    ({ userInitiated = false } = {}) => {
+      const { recognition: rec, liveTranscription: local, textOnly: typing } = latest.current;
+      rec.resetTranscript();
+      local.reset();
+      liveOffsetRef.current = 0;
+      if (typing) return;
+      if (!micMutedRef.current) startEngine({ userInitiated });
+      startRecorder();
+    },
+    [startEngine, startRecorder]
+  );
 
   /** Stops speech capture and folds what was heard into the editable answer. */
   const stopCaptureAndCommit = useCallback(
     async ({ keepRecorder = false } = {}) => {
-      const { recognition: rec, liveTranscription: local } = latest.current;
       if (!keepRecorder) await stopRecorder({ keep: false });
-      const snapshot = rec.transcript;
-      const recognized = longer((await rec.stop()) || '', snapshot);
-      const localText = (await local.stop({ waitForModel: false })) || '';
-      const heard = joinText(recognized, localText).slice(liveOffsetRef.current);
+      const heard = (await stopEngine({ waitForModel: false })).slice(liveOffsetRef.current);
       const merged = joinText(committedRef.current, heard);
       liveOffsetRef.current = 0;
       latest.current.recognition.resetTranscript();
@@ -307,17 +364,42 @@ export default function InterviewSessionPage() {
       updateCommitted(merged);
       return merged;
     },
-    [stopRecorder, updateCommitted]
+    [stopEngine, stopRecorder, updateCommitted]
   );
 
   const beginListening = useCallback(
-    ({ keepAnswer = false } = {}) => {
+    ({ keepAnswer = false, userInitiated = false } = {}) => {
       if (!keepAnswer) updateCommitted('');
       setPhase('listening');
-      startCapture();
+      startCapture({ userInitiated });
     },
     [setPhase, startCapture, updateCommitted]
   );
+
+  /** "Tap to speak": (re)starts listening from a user gesture, keeping what was heard. */
+  const tapToSpeak = () => {
+    if (phaseRef.current !== 'listening' || latest.current.textOnly) return;
+    const { recognition: rec, liveTranscription: local } = latest.current;
+    if (micMutedRef.current) {
+      micMutedRef.current = false;
+      setMicMuted(false);
+      micStreamRef.current?.getAudioTracks().forEach((track) => {
+        track.enabled = true;
+      });
+    }
+    if (engineRef.current === 'webspeech') {
+      rec.resume();
+      return;
+    }
+    if (local.needsTap && (local.status === 'recording' || local.status === 'loading')) {
+      local.resumeAudio();
+      return;
+    }
+    const heard = local.transcript.slice(liveOffsetRef.current);
+    if (heard) updateCommitted(joinText(committedRef.current, heard));
+    liveOffsetRef.current = 0;
+    local.start();
+  };
 
   // ---------- Interviewer speech ----------
 
@@ -341,8 +423,10 @@ export default function InterviewSessionPage() {
 
   const answerNow = () => {
     if (phaseRef.current !== 'speaking') return;
-    beginListening({ keepAnswer: !!committedRef.current });
+    // Silence the interviewer first so the microphone doesn't hear it; the
+    // phase is switched synchronously below, inside this tap.
     voice.cancel();
+    beginListening({ keepAnswer: !!committedRef.current, userInitiated: true });
   };
 
   const replayQuestion = async () => {
@@ -360,6 +444,8 @@ export default function InterviewSessionPage() {
     try {
       await stopCaptureAndCommit();
       updateCommitted('');
+      // The awaits above may have used up the tap's gesture on iOS, so treat
+      // this as automatic: if the recognizer refuses, "Tap to speak" appears.
       if (phaseRef.current === 'listening') startCapture();
     } finally {
       captureBusyRef.current = false;
@@ -377,9 +463,9 @@ export default function InterviewSessionPage() {
     // has to be paused explicitly rather than only disabling our track.
     const { recognition: rec, liveTranscription: local } = latest.current;
     if (phaseRef.current !== 'listening' || textOnly) return;
-    const usesWebSpeech = rec.isSupported && !rec.error;
+    const usesWebSpeech = engineRef.current === 'webspeech';
     if (!muted) {
-      if (usesWebSpeech) rec.start();
+      if (usesWebSpeech) rec.start({ userInitiated: true });
       else if (local.status !== 'recording' && local.status !== 'loading') local.start();
       return;
     }
@@ -445,10 +531,7 @@ export default function InterviewSessionPage() {
       // blocked camera can never take the microphone down with it.
       let audioStream;
       try {
-        audioStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false
-        });
+        audioStream = await navigator.mediaDevices.getUserMedia({ audio: MIC_CONSTRAINTS, video: false });
       } catch (error) {
         if (!cancelled) {
           setMediaError(error?.name || 'Error');
@@ -460,7 +543,18 @@ export default function InterviewSessionPage() {
         audioStream.getTracks().forEach((track) => track.stop());
         return;
       }
-      micStreamRef.current = audioStream;
+      // Pick the speech engine. Permission is granted now either way.
+      const { recognition: rec, liveTranscription: local } = latest.current;
+      const chosen = rec.isSupported ? 'webspeech' : 'local';
+      setEngine(chosen);
+      if (chosen === 'webspeech' && IS_MOBILE) {
+        // Hand the microphone over to the browser's recognizer (see IS_MOBILE).
+        audioStream.getTracks().forEach((track) => track.stop());
+      } else {
+        micStreamRef.current = audioStream;
+      }
+      // Start downloading the on-device model now, while the question is read.
+      if (chosen === 'local') local.preload();
 
       // The camera is optional and only powers emotion analysis.
       await startCamera();
@@ -471,7 +565,7 @@ export default function InterviewSessionPage() {
     return () => {
       cancelled = true;
     };
-  }, [phase, setPhase, startCamera]);
+  }, [phase, setEngine, setPhase, startCamera]);
 
   // Ask the first question once everything is ready.
   useEffect(() => {
@@ -481,19 +575,21 @@ export default function InterviewSessionPage() {
     }
   }, [phase, question, askQuestion]);
 
-  // If browser recognition fails mid-answer, switch to on-device transcription.
-  const startLiveTranscription = liveTranscription.start;
+  // If browser recognition can't work on this device (blocked, no network,
+  // never hears audio...), keep what it heard and switch to on-device
+  // transcription for the rest of the interview.
   useEffect(() => {
-    if (
-      phase === 'listening' &&
-      liveFallbackEnabled &&
-      !micMuted &&
-      recognition.error &&
-      liveTranscription.status === 'idle'
-    ) {
-      startLiveTranscription();
-    }
-  }, [phase, liveFallbackEnabled, micMuted, recognition.error, liveTranscription.status, startLiveTranscription]);
+    if (engine !== 'webspeech' || !recognition.error || textOnly) return;
+    const heard = recognition.transcript.slice(liveOffsetRef.current);
+    if (heard) updateCommitted(joinText(committedRef.current, heard));
+    liveOffsetRef.current = 0;
+    recognition.resetTranscript();
+    setEngine('local');
+    const local = latest.current.liveTranscription;
+    if (phaseRef.current === 'listening' && !micMutedRef.current) local.start();
+    else local.preload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engine, recognition.error, textOnly]);
 
   useEffect(() => {
     if (!startedAt || phase === 'completed') return undefined;
@@ -553,18 +649,15 @@ export default function InterviewSessionPage() {
   const submitAnswer = async () => {
     if (phaseRef.current !== 'listening' || captureBusyRef.current) return;
     setPhase('processing_answer');
-    const { recognition: rec, liveTranscription: local, aiProviders: providers, textOnly: typing } = latest.current;
+    const { aiProviders: providers, textOnly: typing } = latest.current;
 
     const recordedAudio = await stopRecorder();
     let transcript = committedRef.current;
     if (!typing) {
-      const snapshot = rec.transcript;
-      const recognized = longer((await rec.stop()) || '', snapshot);
-      const usesLocal = !rec.isSupported || !!rec.error;
-      const localText = usesLocal
-        ? (await local.stop({ waitForModel: !joinText(committedRef.current, recognized) && !recordedAudio })) || ''
-        : '';
-      transcript = joinText(committedRef.current, joinText(recognized, localText).slice(liveOffsetRef.current));
+      // Wait for the last spoken phrase unless there's already an answer to send.
+      const heard = await stopEngine({ waitForModel: !committedRef.current.trim() && !recordedAudio });
+      transcript = joinText(committedRef.current, heard.slice(liveOffsetRef.current));
+      liveOffsetRef.current = 0;
     }
     transcript = transcript.trim();
 
@@ -624,6 +717,7 @@ export default function InterviewSessionPage() {
     try {
       await stopRecorder({ keep: false });
       await latest.current.recognition.stop();
+      latest.current.liveTranscription.reset();
       await flushEmotionBuffer();
       const { data } = await sessionsApi.terminate(sessionId);
       releaseMedia();
@@ -716,9 +810,17 @@ export default function InterviewSessionPage() {
           : 'idle';
   const isBusy = phase === 'processing_answer' || phase === 'generating_feedback' || phase === 'generating_question';
   const progressPct = totalQuestions > 0 ? Math.round((questionIndex / totalQuestions) * 100) : 0;
-  const liveHeard = joinText(recognition.transcript, liveTranscription.transcript).slice(liveOffsetRef.current);
+  const usingWebSpeech = engine === 'webspeech';
+  const liveText = usingWebSpeech ? recognition.transcript : liveTranscription.transcript;
+  const liveHeard = liveText.slice(liveOffsetRef.current);
   const answerText = phase === 'listening' ? joinText(committedText, liveHeard) : committedText;
-  const usingWebSpeech = recognition.isSupported && !recognition.error;
+  const showTapToSpeak =
+    phase === 'listening' &&
+    !textOnly &&
+    !micMuted &&
+    (usingWebSpeech
+      ? recognition.needsTap || (!recognition.isListening && !recognition.error)
+      : liveTranscription.needsTap || ['idle', 'ready', 'error'].includes(liveTranscription.status));
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--color-surface-alt)]">
@@ -850,19 +952,34 @@ export default function InterviewSessionPage() {
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-[var(--color-text)]">Your answer</h2>
               {phase === 'listening' && !textOnly && (
-                <span className="text-xs text-[var(--color-text-muted)]">
-                  {micMuted ? 'Microphone muted' : usingWebSpeech ? 'Live transcription' : 'On-device transcription'}
-                </span>
+                <MicStatus
+                  micMuted={micMuted}
+                  stalled={showTapToSpeak}
+                  usingWebSpeech={usingWebSpeech}
+                  recognition={recognition}
+                  liveTranscription={liveTranscription}
+                />
               )}
             </div>
 
             <TranscriptionNotices
               phase={phase}
               textOnly={textOnly}
+              engine={engine}
               recognition={recognition}
               liveTranscription={liveTranscription}
-              aiProviders={aiProviders}
             />
+
+            {showTapToSpeak && (
+              <button
+                type="button"
+                onClick={tapToSpeak}
+                className="focus-ring mt-3 flex w-full items-center justify-center gap-2.5 rounded-xl bg-emerald-600 px-4 py-4 text-base font-semibold text-white shadow-md transition-colors hover:bg-emerald-700 active:bg-emerald-800"
+              >
+                <MicIcon className="h-6 w-6" />
+                {liveTranscription.status === 'error' && !usingWebSpeech ? 'Tap to try the microphone again' : 'Tap to start speaking'}
+              </button>
+            )}
 
             {phase === 'speaking' && (
               <p className="mt-3 text-sm text-[var(--color-text-muted)]">
@@ -896,7 +1013,7 @@ export default function InterviewSessionPage() {
                 }
                 value={answerText}
                 onChange={(event) => {
-                  liveOffsetRef.current = joinText(recognition.transcript, liveTranscription.transcript).length;
+                  liveOffsetRef.current = liveTextNow().length;
                   updateCommitted(event.target.value);
                 }}
               />
@@ -998,7 +1115,37 @@ function PhaseChip({ phase, micMuted, textOnly }) {
   );
 }
 
-function TranscriptionNotices({ phase, textOnly, recognition, liveTranscription, aiProviders }) {
+function MicStatus({ micMuted, stalled, usingWebSpeech, recognition, liveTranscription }) {
+  let label;
+  let live = false;
+  if (micMuted) label = 'Microphone muted';
+  else if (stalled) label = 'Not listening';
+  else if (usingWebSpeech) {
+    live = true;
+    label = recognition.isHearing ? 'Listening - speak now' : 'Starting microphone';
+  } else if (liveTranscription.status === 'loading') label = 'Preparing';
+  else {
+    live = true;
+    label = liveTranscription.isHearing
+      ? 'Hearing you'
+      : liveTranscription.isTranscribing
+        ? 'Writing what you said'
+        : 'Listening - speak now';
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--color-text-muted)]" role="status" aria-live="polite">
+      {live && (
+        <span className="relative flex h-2 w-2" aria-hidden="true">
+          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-500 opacity-75" />
+          <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+        </span>
+      )}
+      {label}
+    </span>
+  );
+}
+
+function TranscriptionNotices({ phase, textOnly, engine, recognition, liveTranscription }) {
   if (textOnly) {
     return (
       <p className="mt-3 rounded-xl bg-[var(--color-surface-alt)] p-3 text-xs text-[var(--color-text-muted)]">
@@ -1006,24 +1153,31 @@ function TranscriptionNotices({ phase, textOnly, recognition, liveTranscription,
       </p>
     );
   }
+  const usingLocal = engine === 'local';
   return (
     <>
-      {liveTranscription.status === 'loading' && (
+      {usingLocal && liveTranscription.status === 'loading' && (
         <p className="mt-3 flex items-center gap-2.5 rounded-xl bg-brand-500/10 p-3 text-xs font-medium text-brand-700 dark:text-brand-300">
           <Spinner size={14} className="text-brand-500" />
           Preparing on-device speech recognition
-          {liveTranscription.loadProgress > 0 && ` (${liveTranscription.loadProgress}%)`}. This is a one-time download.
+          {liveTranscription.loadProgress > 0 && ` (${liveTranscription.loadProgress}%)`}. This is a one-time download;
+          keep speaking, your words are being recorded.
         </p>
       )}
-      {phase === 'listening' && recognition.error && (
+      {phase === 'listening' && usingLocal && recognition.error && (
         <p className="mt-3 rounded-xl bg-amber-50 p-3 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
-          Browser speech recognition reported an issue ({recognition.error}). On-device
-          {aiProviders.whisper ? ' or server ' : ' '}transcription will be used instead, and you can type your answer.
+          This browser&apos;s built-in speech recognition isn&apos;t available ({recognition.error}), so speech is now
+          transcribed on your device instead. You can also type your answer.
         </p>
       )}
-      {liveTranscription.error && (
+      {phase === 'listening' && usingLocal && liveTranscription.needsTap && (
         <p className="mt-3 rounded-xl bg-amber-50 p-3 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
-          Live transcription had a problem ({liveTranscription.error}). You can keep speaking or type your answer.
+          Your browser needs a tap before it lets the microphone record.
+        </p>
+      )}
+      {usingLocal && liveTranscription.error && (
+        <p className="mt-3 rounded-xl bg-amber-50 p-3 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
+          {liveTranscription.error}
         </p>
       )}
     </>
