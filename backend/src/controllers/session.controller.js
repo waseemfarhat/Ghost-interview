@@ -141,6 +141,15 @@ export const listSessions = asyncHandler(async (req, res) => {
     InterviewSession.countDocuments(filter)
   ]);
 
+  // A report can be shown when one is stored, or when answers exist so it can
+  // be generated on demand. Interviews ended before any answer have none.
+  const ids = items.map((s) => s._id);
+  const [reportSessions, answeredSessions] = await Promise.all([
+    Report.distinct('session', { session: { $in: ids } }),
+    SpeechRecord.distinct('session', { session: { $in: ids } })
+  ]);
+  const reportable = new Set([...reportSessions, ...answeredSessions].map(String));
+
   res.json({
     success: true,
     data: {
@@ -148,6 +157,7 @@ export const listSessions = asyncHandler(async (req, res) => {
         id: s._id,
         jobRole: s.jobRole,
         status: s.status,
+        hasReport: s.status !== 'active' && reportable.has(String(s._id)),
         totalQuestions: s.questions.length,
         currentQuestionIndex: s.currentQuestionIndex,
         startTime: s.startTime,

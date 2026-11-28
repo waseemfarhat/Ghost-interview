@@ -17,6 +17,7 @@ export default function ReportPage() {
   const [report, setReport] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isExporting, setIsExporting] = useState(false);
+  const [loadError, setLoadError] = useState(null);
 
   const handleExportPdf = () => {
     if (!report) return;
@@ -38,7 +39,7 @@ export default function ReportPage() {
         const { data } = await reportsApi.getBySession(sessionId);
         if (!cancelled) setReport(data.data.report);
       } catch (error) {
-        toast.error(extractErrorMessage(error));
+        if (!cancelled) setLoadError(extractErrorMessage(error));
       } finally {
         if (!cancelled) setIsLoading(false);
       }
@@ -59,11 +60,20 @@ export default function ReportPage() {
             <path d="M14 2v6h6M9 15h6" />
           </svg>
         </span>
-        <h1 className="mt-4 text-lg font-semibold text-[var(--color-text)]">Report not found</h1>
-        <p className="mt-1 text-sm text-[var(--color-text-muted)]">This report may have been removed or the link is incorrect.</p>
-        <Link to="/dashboard" className="mt-5 inline-block">
-          <Button>Back to dashboard</Button>
-        </Link>
+        <h1 className="mt-4 text-lg font-semibold text-[var(--color-text)]">Report not available</h1>
+        <p className="mt-1 text-sm text-[var(--color-text-muted)]">
+          {loadError || 'This report may have been removed or the link is incorrect.'}
+        </p>
+        <div className="mt-5 flex flex-col justify-center gap-2 sm:flex-row">
+          <Link to="/interview/new">
+            <Button className="w-full">Start a new interview</Button>
+          </Link>
+          <Link to="/dashboard">
+            <Button variant="secondary" className="w-full">
+              Back to dashboard
+            </Button>
+          </Link>
+        </div>
       </Card>
     );
   }

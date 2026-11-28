@@ -7,7 +7,7 @@ import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
 import { useLiveTranscription } from '../../hooks/useLiveTranscription';
 import { useSpeechSynthesis } from '../../hooks/useSpeechSynthesis';
 import { useFaceEmotionDetector } from '../../hooks/useFaceEmotionDetector';
-import { InterviewerAvatar, AvatarBoundary } from '../../components/interview/InterviewerAvatar';
+import { InterviewerAvatar, InterviewerBackdrop, AvatarBoundary } from '../../components/interview/InterviewerAvatar';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
@@ -868,13 +868,7 @@ export default function InterviewSessionPage() {
           className="relative flex min-h-[320px] flex-col overflow-hidden rounded-2xl bg-gradient-to-b from-slate-700 via-slate-800 to-slate-900 shadow-lg sm:min-h-[420px]"
           aria-label="Interviewer"
         >
-          <div
-            className="pointer-events-none absolute inset-0 opacity-60"
-            style={{
-              background:
-                'radial-gradient(circle at 20% 15%, rgba(255,255,255,0.10), transparent 35%), radial-gradient(circle at 85% 30%, rgba(139,116,255,0.18), transparent 40%)'
-            }}
-          />
+          <InterviewerBackdrop className="pointer-events-none absolute inset-0 h-full w-full" />
 
           <div className="absolute left-4 top-4 z-10">
             <PhaseChip phase={phase} micMuted={micMuted} textOnly={textOnly} />
@@ -892,7 +886,7 @@ export default function InterviewSessionPage() {
 
           <div className="absolute bottom-4 left-4 z-10 rounded-lg bg-black/45 px-3 py-1.5 text-white backdrop-blur-sm">
             <p className="text-sm font-semibold">AI Interviewer</p>
-            <p className="text-xs text-white/75">Ghost Interview</p>
+            <p className="text-xs text-white/75">Senior Recruiter · Ghost Interview</p>
           </div>
 
           {/* Self view (picture-in-picture) */}

@@ -198,12 +198,16 @@ export default function DashboardPage() {
                       {new Date(s.createdAt).toLocaleDateString()}
                     </td>
                     <td className="py-3">
-                      {s.status === 'completed' || s.status === 'terminated' ? (
+                      {s.hasReport ? (
                         <Link to={`/reports/${s.id}`} className="font-semibold text-brand-600 hover:underline dark:text-brand-300">
                           View report
                         </Link>
+                      ) : s.status === 'active' ? (
+                        <span className="text-[var(--color-text-muted)]">In progress</span>
                       ) : (
-                        <span className="text-[var(--color-text-muted)]">—</span>
+                        <span className="text-xs text-[var(--color-text-muted)]" title="The interview ended before any answer was submitted">
+                          No answers recorded
+                        </span>
                       )}
                     </td>
                   </tr>
