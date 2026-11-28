@@ -888,7 +888,7 @@ export default function InterviewSessionPage() {
                 // Photorealistic interviewer; falls back to the drawn avatar if the photo can't load.
                 <PhotoInterviewer
                   mode={avatarMode}
-                  getMouthLevel={voice.getMouthLevel}
+                  getMouthShape={voice.getMouthShape}
                   onError={() => setPhotoFailed(true)}
                   className="absolute inset-0 h-full w-full"
                 />
