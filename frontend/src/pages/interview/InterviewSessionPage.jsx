@@ -8,6 +8,7 @@ import { useLiveTranscription } from '../../hooks/useLiveTranscription';
 import { useSpeechSynthesis } from '../../hooks/useSpeechSynthesis';
 import { useFaceEmotionDetector } from '../../hooks/useFaceEmotionDetector';
 import { InterviewerAvatar, InterviewerBackdrop, AvatarBoundary } from '../../components/interview/InterviewerAvatar';
+import { PhotoInterviewer } from '../../components/interview/PhotoInterviewer';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
@@ -128,6 +129,7 @@ export default function InterviewSessionPage() {
   const [micMuted, setMicMuted] = useState(false);
   const [cameraStatus, setCameraStatus] = useState('off'); // off | starting | on | blocked
   const [cameraError, setCameraError] = useState(null);
+  const [photoFailed, setPhotoFailed] = useState(false);
   const [isEndDialogOpen, setIsEndDialogOpen] = useState(false);
   const [isEnding, setIsEnding] = useState(false);
   const [errorMessage, setErrorMessage] = useState(null);
@@ -868,7 +870,7 @@ export default function InterviewSessionPage() {
           className="relative flex min-h-[320px] flex-col overflow-hidden rounded-2xl bg-gradient-to-b from-slate-700 via-slate-800 to-slate-900 shadow-lg sm:min-h-[420px]"
           aria-label="Interviewer"
         >
-          <InterviewerBackdrop className="pointer-events-none absolute inset-0 h-full w-full" />
+          {photoFailed && <InterviewerBackdrop className="pointer-events-none absolute inset-0 h-full w-full" />}
 
           <div className="absolute left-4 top-4 z-10">
             <PhaseChip phase={phase} micMuted={micMuted} textOnly={textOnly} />
@@ -876,11 +878,21 @@ export default function InterviewSessionPage() {
 
           <div className="relative flex flex-1 items-end justify-center pt-12">
             <AvatarBoundary>
-              <InterviewerAvatar
-                mode={avatarMode}
-                getMouthLevel={voice.getMouthLevel}
-                className="absolute inset-x-0 bottom-0 mx-auto h-[calc(100%-3rem)] w-full"
-              />
+              {photoFailed ? (
+                <InterviewerAvatar
+                  mode={avatarMode}
+                  getMouthLevel={voice.getMouthLevel}
+                  className="absolute inset-x-0 bottom-0 mx-auto h-[calc(100%-3rem)] w-full"
+                />
+              ) : (
+                // Photorealistic interviewer; falls back to the drawn avatar if the photo can't load.
+                <PhotoInterviewer
+                  mode={avatarMode}
+                  getMouthLevel={voice.getMouthLevel}
+                  onError={() => setPhotoFailed(true)}
+                  className="absolute inset-0 h-full w-full"
+                />
+              )}
             </AvatarBoundary>
           </div>
 
